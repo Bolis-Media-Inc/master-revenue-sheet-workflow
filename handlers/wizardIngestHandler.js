@@ -217,20 +217,38 @@ async function ingestWizardBrief(telegram, payload) {
     }
   }
 
-  // ── 4. Send per-page brief text to each page chat ───────────────────────
-  // ONLY the brief text — media + caption forwarding is handled by Greg
-  // using a user-account session (sales_bolismedia). Bot accounts can't
-  // forwardMessage other bots' posts (Telegram's bot-to-bot filter), and
-  // file_ids are bot-scoped so re-sending via sendDocument doesn't work
-  // either. User accounts aren't subject to that filter, so Greg does it
-  // post-handoff via userClient.forwardMessages.
+  // ── 4. Send the brief on to the results feed / page chats ───────────────
+  // Telegram's bot-to-bot filter only stops Greg's posts from arriving as
+  // UPDATES; forwardMessage by message_id works on any message in a chat this
+  // bot belongs to, so the creatives Greg posted can be forwarded from
+  // Internal Network Ads. Per-page mode below still sends brief text only.
   const RESULTS_CHAT_ID = process.env.RESULTS_CHAT_ID;
   if (RESULTS_CHAT_ID) {
-    // Single-destination mode: send the FULL brief ONCE to the results chat (a
-    // per-brief feed the team replies to with insights), not per-page. Then mark
-    // every page forwarded so the books/DB match.
+    // Single-destination mode: forward the creatives + caption + brief ONCE
+    // to the results chat (a per-brief feed the team replies to with
+    // insights), not per-page — same as a hand-posted brief. Then mark every
+    // page forwarded so the books/DB match.
+    const dest = String(RESULTS_CHAT_ID);
+    const mediaIds = [];
+    for (const p of pages) {
+      for (const id of (p.media_message_ids || [])) if (!mediaIds.includes(id)) mediaIds.push(id);
+    }
+    if (brief.caption_message_id) mediaIds.push(brief.caption_message_id);
+    for (const id of mediaIds) {
+      try {
+        await telegram.forwardMessage(dest, source_chat_id, id);
+      } catch (err) {
+        errors.push(`media ${id} → results: ${err.message}`);
+        console.error(`[ingest-wizard-brief] ❌ Media ${id} → results: ${err.message}`);
+      }
+    }
     try {
-      await telegram.sendMessage(String(RESULTS_CHAT_ID), brief.raw_text || buildPerPageBrief(brief, pages[0] || {}));
+      try {
+        await telegram.forwardMessage(dest, source_chat_id, brief.brief_message_id);
+      } catch (fwdErr) {
+        console.warn(`[ingest-wizard-brief] brief forward failed (${fwdErr.message}) — sending text instead`);
+        await telegram.sendMessage(dest, brief.raw_text || buildPerPageBrief(brief, pages[0] || {}));
+      }
       writes.forwarded_chats++;
     } catch (err) {
       errors.push(`brief → results: ${err.message}`);
@@ -254,7 +272,7 @@ async function ingestWizardBrief(telegram, payload) {
         const perPageBrief = buildPerPageBrief(brief, p);
         await telegram.sendMessage(String(destChatId), perPageBrief);
         writes.forwarded_chats++;
-        // Mark forwarded — Greg's userClient takes care of media+caption next
+        // Mark forwarded (per-page mode sends the brief text only)
         const pageRowId = pageRowIdByHandle.get(handle);
         if (pageRowId) {
           await adBriefs.markPageForwarded(pageRowId, {}).catch(() => {});

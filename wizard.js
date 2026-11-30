@@ -1403,21 +1403,22 @@ async function forwardMediaViaUserClient(replaySession, postResult) {
  * without needing file_ids (which are bot-scoped). Tracker also owns
  * the sheets/DB code paths so we don't duplicate them in Greg.
  *
- * Reads WIZARD_INGEST_TOKEN + TRACKER_INGEST_URL from env. Logs on
- * failure but never throws — the user-visible part of the approve
- * flow (chat post + DM) already succeeded before this runs.
+ * Reads WIZARD_INGEST_TOKEN + TRACKER_INGEST_URL from env. Never throws —
+ * returns { ok, error?, writes?, errors? } so the approve flow can tell the
+ * reviewer when the post went up but the sheets weren't written.
  */
 async function handoffToTracker(ctx, adSession, replaySession, postResult) {
   const TRACKER_URL  = process.env.TRACKER_INGEST_URL || "";
   const INGEST_TOKEN = process.env.WIZARD_INGEST_TOKEN || "";
   if (!TRACKER_URL || !INGEST_TOKEN) {
     console.warn("[wizard] handoffToTracker: TRACKER_INGEST_URL or WIZARD_INGEST_TOKEN not set — skipping");
-    return;
+    return { ok: false, error: "TRACKER_INGEST_URL / WIZARD_INGEST_TOKEN not set on Greg" };
   }
 
   const answers = replaySession.answers;
   const pages   = Array.isArray(answers.pages) ? answers.pages : [];
-  if (!pages.length || !postResult.briefMsg) return;
+  if (!pages.length) return { ok: false, error: "no pages in submission" };
+  if (!postResult.briefMsg) return { ok: false, error: "brief message wasn't posted" };
 
   // Resolve per-page price + bulk number from wizard answers shape
   const perPageInfo = (handle) => {
@@ -1471,8 +1472,9 @@ async function handoffToTracker(ctx, adSession, replaySession, postResult) {
       };
     }),
     sender: {
-      telegram_user_id:  ctx.from?.id ?? adSession.user_id ?? null,
-      telegram_username: ctx.from?.username ?? null,
+      // The contributor who submitted the ad (not the approver who clicked).
+      telegram_user_id:  adSession.user_id ?? ctx.from?.id ?? null,
+      telegram_username: adSession.payload?.wizard?.userInfo?.username ?? ctx.from?.username ?? null,
       session_id:        adSession.id,
     },
   };
@@ -1490,11 +1492,16 @@ async function handoffToTracker(ctx, adSession, replaySession, postResult) {
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       console.error(`[wizard] handoff HTTP ${res.status}:`, JSON.stringify(body));
-      return;
+      const errs = Array.isArray(body.errors) && body.errors.length ? body.errors.join("; ") : (body.error || `HTTP ${res.status}`);
+      // A 500 can still mean the rows were written (ok=false on any partial
+      // error) — pass the counts through so the reviewer sees what landed.
+      return { ok: false, error: errs, writes: body.writes || null, errors: body.errors || [] };
     }
     console.log(`[wizard] ✅ Handoff result:`, JSON.stringify(body.writes), body.errors?.length ? `errors=${body.errors.length}` : "");
+    return { ok: true, writes: body.writes || null, errors: body.errors || [] };
   } catch (err) {
     console.error(`[wizard] handoff failed: ${err.message}`);
+    return { ok: false, error: err.message };
   }
 }
 
@@ -2474,6 +2481,8 @@ const _editSessions = new Map(); // userId → { kind, tplId, field, msgId }
 // When a sales reviewer taps ❌ Reject on a review card, we send a force_reply
 // prompt asking for a note. The next text message that targets that prompt is
 // consumed as the rejection reason. 10-min TTL; cleanup via fixed interval.
+// Wizard-review approvals currently posting (guards a double-click double-post).
+const _approvesInFlight = new Set();
 const _pendingRejectPrompts = new Map(); // promptMessageId → { sessionId, approverTelegramId, chatId, createdAt }
 setInterval(() => {
   const cutoff = Date.now() - 10 * 60 * 1000;
@@ -2704,84 +2713,144 @@ bot.on("callback_query", async (ctx) => {
         chatId:  wizardState.sourceChatId,
       };
 
-      // ── Post brief to Internal Network Ads AS sales_bolismedia ────────
-      // The post must appear from a USER account (not from Greg the bot)
-      // so bm_tracking_bot's webhook fires — Telegram blocks bot-to-bot
-      // message delivery, so a Greg-bot post would be invisible.
-      // postAsUserClient downloads each Marcel-DM media via Greg's bot,
-      // re-uploads via sales_bolismedia gramJS session. bm_tracking_bot
-      // then sees and processes via its normal handleAdMessage path:
-      //   parse → bundle scan → per-page forwarding → sheet writes →
-      //   DB tracking → master Forwarded checkbox.
-      // No more inter-service handoff needed — same pipeline as a
-      // Danielson-posted brief.
-      const postRes = await postAsUserClient(ctx.telegram, replaySession);
-      if (!postRes.ok) {
-        console.error(`[wizard] postAsUserClient failed: ${postRes.error}`);
+      // One approve at a time per submission — a double-click would post twice.
+      if (_approvesInFlight.has(sessionId)) {
+        await ctx.answerCbQuery("Already posting — hang on", { show_alert: true });
+        return;
       }
+      _approvesInFlight.add(sessionId);
+      try {
+        // Posting media can outlast Telegram's callback window; answer now and
+        // report the outcome in the review chat instead.
+        await ctx.answerCbQuery("⏳ Posting to Internal Network Ads…").catch(() => {});
+        const approver = ctx.from?.username ? "@" + escapeMd(ctx.from.username) : escapeMd(ctx.from?.first_name || `user ${ctx.from?.id}`);
+        const reviewChatId = adSession.review_msg?.chatId || ctx.chat?.id;
 
-      // Persist the posted brief's chatId+messageId so bm_tracking_bot's
-      // 2-min debounce gate (task #47) can distinguish a wizard handoff
-      // from a manual sales_bolismedia post. Without this, the bot would
-      // unnecessarily debounce wizard-approved briefs by 2 min — they've
-      // already been through admin approval and shouldn't wait again.
-      if (postRes.ok && postRes.briefMsgId && sessionsLib._supabase) {
-        try {
-          await sessionsLib._supabase
-            .from("ad_sessions")
-            .update({
-              internal_brief: {
-                chatId:    Number(TARGET_CHAT),
-                messageId: postRes.briefMsgId,
-              },
-            })
-            .eq("id", sessionId);
-        } catch (err) {
-          console.error(`[wizard] failed to persist internal_brief: ${err.message}`);
+        // ── Post + log ─────────────────────────────────────────────────────
+        // Default: Greg posts the brief + creatives to Internal Network Ads as
+        // the BOT, then hands the structured brief to the Tracker over HTTP
+        // (/api/ingest-wizard-brief), which writes master + page sheets +
+        // Ledger + DB and forwards to the results feed. Telegram doesn't
+        // deliver bot posts to other bots, so the HTTP handoff is how the
+        // Tracker learns about it — no Telegram user login needed.
+        //
+        // WIZARD_POST_VIA_USER_CLIENT=1 restores the old route: post as the
+        // sales_bolismedia user session so the Tracker picks it up from the
+        // chat like a hand-posted brief. That session expires and has to be
+        // re-created with setup-session.js.
+        const viaUserClient = process.env.WIZARD_POST_VIA_USER_CLIENT === "1";
+        let posted = false, briefMsgId = null, postError = null, logResult = null;
+        if (viaUserClient) {
+          const postRes = await postAsUserClient(ctx.telegram, replaySession);
+          posted = !!postRes.ok;
+          briefMsgId = postRes.briefMsgId || null;
+          if (!posted) postError = postRes.error || "user-client post failed";
+        } else {
+          try {
+            const postResult = await postToGroup(ctx.telegram, replaySession);
+            posted = !!postResult.briefMsg;
+            briefMsgId = postResult.briefMsg?.message_id || null;
+            if (posted) logResult = await handoffToTracker(ctx, adSession, replaySession, postResult);
+            else postError = "brief message wasn't posted";
+          } catch (err) {
+            postError = err.message || String(err);
+          }
         }
-      }
 
-      // Bump bulk/campaign template ref counters if the contributor used one
-      if (wizardState.bulkTemplateId) {
-        const bidx = KNOWN_BULKS.findIndex((t) => t.id === wizardState.bulkTemplateId);
-        if (bidx >= 0) { KNOWN_BULKS[bidx].lastRefNum = (KNOWN_BULKS[bidx].lastRefNum || 0) + 1; saveBulks(); }
-      }
-      if (wizardState.campaignTemplateId) {
-        const cidx = KNOWN_CAMPAIGNS.findIndex((t) => t.id === wizardState.campaignTemplateId);
-        if (cidx >= 0) { KNOWN_CAMPAIGNS[cidx].lastRefNum = (KNOWN_CAMPAIGNS[cidx].lastRefNum || 0) + 1; saveCampaigns(); }
-      }
-
-      await sessionsLib.markSent(sessionId);
-
-      // Edit the review card to lock it out
-      if (adSession.review_msg) {
-        try {
-          await ctx.telegram.editMessageText(
-            adSession.review_msg.chatId,
-            adSession.review_msg.messageId,
-            undefined,
-            `✅ *Approved + posted to Internal Network Ads*\n_Approved by ${ctx.from?.username ? "@" + escapeMd(ctx.from.username) : escapeMd(ctx.from?.first_name || `user ${ctx.from?.id}`)}_`,
-            { parse_mode: "Markdown" },
-          );
-        } catch (_) {}
-      }
-
-      // DM the contributor
-      if (adSession.user_id) {
-        try {
+        if (!posted) {
+          // Leave the submission pending_review so it can be approved again.
+          console.error(`[wizard] approve ${sessionId}: post failed — ${postError}`);
           await ctx.telegram.sendMessage(
-            adSession.user_id,
-            "✅ Your ad was approved and posted to Internal Network Ads.",
-          );
-        } catch (e) {
-          console.warn(`[wizard] approve notify contributor ${adSession.user_id}: ${e.message}`);
+            reviewChatId,
+            `❌ *Approve failed — nothing was logged*\n` +
+            `Couldn't post submission \`${sessionId.slice(0, 8)}…\` to Internal Network Ads:\n_${escapeMd(postError)}_\n\n` +
+            `It's still pending — tap Approve again once fixed. ` +
+            `(If some creatives did go up before the error, delete them first.)`,
+            { parse_mode: "Markdown", reply_to_message_id: adSession.review_msg?.messageId },
+          ).catch(() => {});
+          return;
         }
-      }
 
-      await ctx.answerCbQuery("✅ Posted to Internal Network Ads");
+        // Record where the brief landed (debounce gate for the user-client
+        // route; audit trail for both).
+        if (briefMsgId && sessionsLib._supabase) {
+          try {
+            await sessionsLib._supabase
+              .from("ad_sessions")
+              .update({ internal_brief: { chatId: Number(TARGET_CHAT), messageId: briefMsgId } })
+              .eq("id", sessionId);
+          } catch (err) {
+            console.error(`[wizard] failed to persist internal_brief: ${err.message}`);
+          }
+        }
+
+        // Bump bulk/campaign template ref counters if the contributor used one
+        if (wizardState.bulkTemplateId) {
+          const bidx = KNOWN_BULKS.findIndex((t) => t.id === wizardState.bulkTemplateId);
+          if (bidx >= 0) { KNOWN_BULKS[bidx].lastRefNum = (KNOWN_BULKS[bidx].lastRefNum || 0) + 1; saveBulks(); }
+        }
+        if (wizardState.campaignTemplateId) {
+          const cidx = KNOWN_CAMPAIGNS.findIndex((t) => t.id === wizardState.campaignTemplateId);
+          if (cidx >= 0) { KNOWN_CAMPAIGNS[cidx].lastRefNum = (KNOWN_CAMPAIGNS[cidx].lastRefNum || 0) + 1; saveCampaigns(); }
+        }
+
+        // The post is up, so mark sent either way — re-approving would post
+        // it twice. A logging failure is surfaced below for a manual fix.
+        await sessionsLib.markSent(sessionId);
+
+        // "Logged" = every page got its master row. The Tracker reports
+        // ok=false for any hiccup (e.g. one creative failing to forward to the
+        // results feed), so judge by the master write count and show the rest
+        // as a note.
+        const w = logResult?.writes;
+        const pageCount = (wizardState.answers.pages || []).length;
+        const logged = viaUserClient || (!!w && w.master_rows >= pageCount);
+        const logNote = logged && logResult?.errors?.length ? `\n_Note: ${escapeMd(logResult.errors.join("; ").slice(0, 300))}_` : "";
+        const logLine = viaUserClient
+          ? ""
+          : logged
+            ? `\n📒 Logged: master ${w.master_rows} · page sheets ${w.page_rows}${logNote}`
+            : `\n⚠️ *Posted but NOT fully logged to the sheets* — ${escapeMd(logResult?.error || "unknown error")}` +
+              (w ? `\n(master ${w.master_rows}, page sheets ${w.page_rows} written)` : "") +
+              `\nSession \`${sessionId}\` — log it by hand or ask Claude.`;
+
+        // Edit the review card to lock it out
+        if (adSession.review_msg) {
+          try {
+            await ctx.telegram.editMessageText(
+              adSession.review_msg.chatId,
+              adSession.review_msg.messageId,
+              undefined,
+              `✅ *Approved + posted to Internal Network Ads*\n_Approved by ${approver}_${logLine}`,
+              { parse_mode: "Markdown" },
+            );
+          } catch (_) {}
+        }
+        if (!logged) {
+          await ctx.telegram.sendMessage(reviewChatId, `⚠️ Submission \`${sessionId.slice(0, 8)}…\` posted but NOT fully logged to the sheets: ${escapeMd(logResult?.error || "unknown error")}`, { parse_mode: "Markdown" }).catch(() => {});
+          if (WIZARD_ADMIN_ID && WIZARD_ADMIN_ID !== ctx.from?.id) {
+            await ctx.telegram.sendMessage(WIZARD_ADMIN_ID, `⚠️ Greg approve ${sessionId}: posted to Internal Network Ads but the Tracker handoff failed — ${logResult?.error || "unknown error"}`).catch(() => {});
+          }
+        }
+
+        // DM the contributor
+        if (adSession.user_id) {
+          try {
+            await ctx.telegram.sendMessage(
+              adSession.user_id,
+              "✅ Your ad was approved and posted to Internal Network Ads.",
+            );
+          } catch (e) {
+            console.warn(`[wizard] approve notify contributor ${adSession.user_id}: ${e.message}`);
+          }
+        }
+      } finally {
+        _approvesInFlight.delete(sessionId);
+      }
     } catch (e) {
       console.error("[wizard] wreview approve error:", e.message);
-      await ctx.answerCbQuery("Error — see logs", { show_alert: true });
+      // May already have been answered ("Posting…") — then this is a no-op.
+      await ctx.answerCbQuery("Error — see logs", { show_alert: true }).catch(() => {});
     }
     return;
   }
