@@ -3687,10 +3687,18 @@ async function handleAdMessage(ctx) {
             // independently (Stake Day 19: 3 copies, last one media-less).
             //
             // Before deferring THIS copy, cancel any older still-pending copies
-            // for the SAME campaign (same client name) in this chat. Only the
-            // newest copy survives the debounce window and forwards. Matched by
-            // parsed client name — robust to price/page edits between resends.
+            // of the SAME ad in this chat: same client name AND this copy's
+            // pages cover every page of the older one (re-post, or a price /
+            // copy correction). Robust to price edits and to added pages.
+            //
+            // Same client on DIFFERENT pages is a separate ad, not a resend —
+            // the team routinely posts e.g. an AMG campaign as a @tonsil brief
+            // then a @relewans brief seconds apart. Superseding on client name
+            // alone silently dropped those (AMG oklou/Slayyyter 11/27–11/29,
+            // Buzz Me Up 9/4 + 9/8). Both stay pending and process normally.
             try {
+              const { decideSupersede } = require("../lib/supersedeRule");
+              const resolveHandle = (h) => pagesRegistry.resolveHandle(h, 1);
               // NOTE: `parsedList` is declared later in this function (const →
               // temporal dead zone), so derive the client from `parsed` here,
               // which is already in scope. Referencing parsedList threw
@@ -3707,10 +3715,12 @@ async function handleAdMessage(ctx) {
                   const olderText = olderMsg?.text || olderMsg?.caption || "";
                   if (!olderText) continue;
                   const olderParsed = parseAdMessage(olderText, new Date());
-                  const olderClient = (Array.isArray(olderParsed) ? olderParsed[0] : olderParsed)?.client;
-                  if (olderClient && olderClient.trim().toLowerCase() === thisClient) {
+                  const verdict = decideSupersede(olderParsed, parsed, { resolveHandle });
+                  if (verdict.supersede) {
                     await pendingBriefs.markSuperseded(row.chat_id, row.message_id, ctx.message.message_id);
-                    console.log(`[adHandler] ♻️  Superseded older pending copy msg ${row.message_id} ("${olderClient}") — newer copy ${ctx.message.message_id} replaces it`);
+                    console.log(`[adHandler] ♻️  Superseded older pending copy msg ${row.message_id} ("${verdict.olderClient}", pages: ${verdict.olderPages.map((h) => "@" + h).join(" ") || "none"}) — newer copy ${ctx.message.message_id} covers the same pages and replaces it`);
+                  } else if (verdict.reason === "different-pages") {
+                    console.log(`[adHandler] 🔀 NOT superseding msg ${row.message_id} ("${verdict.olderClient}") — newer msg ${ctx.message.message_id} is the same client but different pages (older: ${verdict.olderPages.map((h) => "@" + h).join(" ")}; newer: ${verdict.newerPages.map((h) => "@" + h).join(" ") || "none"}; not covered: ${verdict.missingPages.map((h) => "@" + h).join(" ")}). Keeping both — separate ads.`);
                   }
                 }
               }
