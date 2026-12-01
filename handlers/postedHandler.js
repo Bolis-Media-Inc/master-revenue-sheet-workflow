@@ -95,6 +95,14 @@ function shouldHandle(ctx) {
   // bm_tracking_bot's existing "Posted on" handler in Internal Network
   // Ads.
   if (chatType === "group" || chatType === "supergroup") {
+    // Internal Network Ads: bm_tracking_bot owns "Posted on" there. Since
+    // contributor approvals are now posted BY Greg, the team's normal
+    // "Posted on" reply to the brief is a reply to Greg — don't answer it
+    // ("Couldn't find any of your scheduled ads") or double-process it.
+    // Only an explicit @mention of Greg still opts in.
+    if (TARGET_CHAT_ID && String(ctx.chat?.id) === String(TARGET_CHAT_ID) && POSTED_ON_RE.test(text) && !hasUrl) {
+      return mentionsGreg(ctx);
+    }
     return isReplyToGreg(ctx) || mentionsGreg(ctx);
   }
   return false;
