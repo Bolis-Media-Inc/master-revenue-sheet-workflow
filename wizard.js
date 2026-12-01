@@ -2740,9 +2740,29 @@ bot.on("callback_query", async (ctx) => {
         chatId:  wizardState.sourceChatId,
       };
 
-      // One approve at a time per submission — a double-click would post twice.
+      // One approve per submission. Claim it in the DB *before* posting
+      // (pending_review → sent, only if still pending_review), so a
+      // double-click, a re-delivered callback, or two Greg instances
+      // overlapping during a deploy can't all post it — only the one whose
+      // UPDATE matched goes ahead. The in-memory set is a cheap first check.
+      // A failed post puts it back to pending_review.
       if (_approvesInFlight.has(sessionId)) {
         await ctx.answerCbQuery("Already posting — hang on", { show_alert: true });
+        return;
+      }
+      const { data: claimed, error: claimErr } = await sessionsLib._supabase
+        .from("ad_sessions")
+        .update({ status: "sent" })
+        .eq("id", sessionId)
+        .eq("status", "pending_review")
+        .select("id");
+      if (claimErr) {
+        console.error(`[wizard] approve ${sessionId}: claim failed — ${claimErr.message}`);
+        await ctx.answerCbQuery("Couldn't lock the submission — try again", { show_alert: true }).catch(() => {});
+        return;
+      }
+      if (!claimed || claimed.length === 0) {
+        await ctx.answerCbQuery("Already approved — not posting again", { show_alert: true }).catch(() => {});
         return;
       }
       _approvesInFlight.add(sessionId);
@@ -2785,8 +2805,11 @@ bot.on("callback_query", async (ctx) => {
         }
 
         if (!posted) {
-          // Leave the submission pending_review so it can be approved again.
+          // Release the claim so the submission can be approved again.
           console.error(`[wizard] approve ${sessionId}: post failed — ${postError}`);
+          await sessionsLib._supabase.from("ad_sessions")
+            .update({ status: "pending_review" }).eq("id", sessionId).eq("status", "sent")
+            .then(({ error }) => { if (error) console.error(`[wizard] approve ${sessionId}: release claim — ${error.message}`); });
           await ctx.telegram.sendMessage(
             reviewChatId,
             `❌ *Approve failed — nothing was logged*\n` +
