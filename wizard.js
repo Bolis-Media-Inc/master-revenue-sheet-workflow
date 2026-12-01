@@ -61,6 +61,13 @@ function escapeMd(s) {
   return String(s == null ? "" : s).replace(/([_*`\[])/g, "\\$1");
 }
 
+// Bold a user-typed value — unless it has V1 specials, which can't be escaped
+// inside an entity (the backslash would show); then it goes plain + escaped.
+function mdBold(s) {
+  const v = String(s == null ? "" : s);
+  return /[_*`\[]/.test(v) ? escapeMd(v) : `*${v}*`;
+}
+
 /**
  * True if the Telegram user is a sales-admin who can grant/revoke the
  * sales-contributor role. Today: WIZARD_ADMIN_USER_ID (Connor) only —
@@ -279,12 +286,19 @@ function prevStep(from, session) {
 // ── Summary ───────────────────────────────────────────────────────────────────
 
 function renderSummary(a) {
+  // Every value here is typed by the user (client names, handles with "_",
+  // captions...) and the summary is sent with parse_mode "Markdown". Escape
+  // them, or one stray _ * ` [ makes Telegram reject the whole wizard edit
+  // and the wizard looks frozen (typed text deleted, screen unchanged).
+  const e = escapeMd;
   const lines = [];
   const clientFull = [a.client, a.campaignRef].filter(Boolean).join(" ");
   const r1 = [
-    clientFull           ? `*${clientFull}*`    : null,
-    a.adType             ? a.adType             : null,
-    a.price !== null && a.priceMode === "same" ? `$${a.price}` : (a.priceMode === "per-page" ? "Per page" : null),
+    // Legacy Markdown can't escape inside an entity (the backslash would
+    // show), so only bold the client name when it has no special chars.
+    clientFull           ? mdBold(clientFull) : null,
+    a.adType             ? e(a.adType)          : null,
+    a.price !== null && a.priceMode === "same" ? `$${e(a.price)}` : (a.priceMode === "per-page" ? "Per page" : null),
   ].filter(Boolean).join("  ·  ");
   if (r1) lines.push(r1);
 
@@ -292,14 +306,14 @@ function renderSummary(a) {
     a.postType,
     a.duration,
     a.nif && a.nif !== "none" ? a.nif : null,
-  ].filter(Boolean).join("  ·  ");
+  ].filter(Boolean).map(e).join("  ·  ");
   if (r2) lines.push(r2);
 
-  if (a.time)              lines.push(`🕐  ${a.time}`);
-  if (a.seniors?.length)   lines.push(`👥  ${a.seniors.map((h) => `@${h}`).join("  ")}`);
-  if (a.pages.length)      lines.push(`📄  ${a.pages.map((h) => `@${h}`).join("  ")}`);
-  if (a.format)       lines.push(`📐  ${a.format}`);
-  if (a.caption)      lines.push(`💬  "${a.caption}"`);
+  if (a.time)              lines.push(`🕐  ${e(a.time)}`);
+  if (a.seniors?.length)   lines.push(`👥  ${a.seniors.map((h) => `@${e(h)}`).join("  ")}`);
+  if (a.pages.length)      lines.push(`📄  ${a.pages.map((h) => `@${e(h)}`).join("  ")}`);
+  if (a.format)       lines.push(`📐  ${e(a.format)}`);
+  if (a.caption)      lines.push(`💬  "${e(a.caption)}"`);
 
   return lines.join("\n") || "—";
 }
@@ -544,7 +558,7 @@ function renderContentStep(session) {
       const g     = content.collabGroups[gIdx];
       const existing = content.collabGroups
         .filter((_, i) => i < gIdx)
-        .map((gr, i) => `${i + 1}. @${gr.host}  ·  ${gr.invites.map((h) => `@${h}`).join(" ")}`)
+        .map((gr, i) => `${i + 1}. @${escapeMd(gr.host)}  ·  ${gr.invites.map((h) => `@${escapeMd(h)}`).join(" ")}`)
         .join("\n");
 
       // Show preset picker if no groups built yet and presets exist
@@ -571,13 +585,13 @@ function renderContentStep(session) {
         return {
           text: `📋 *New Ad Brief*\n\n${sum}\n\n` +
                 (existing ? `Groups so far:\n${existing}\n\n` : "") +
-                `🎭  *Group ${gIdx + 1}* · Host: @${g?.host}\n_Invite pages? Type @handles below ↓_`,
+                `🎭  *Group ${gIdx + 1}* · Host: @${escapeMd(g?.host)}\n_Invite pages? Type @handles below ↓_`,
           keyboard: null,
         };
       }
       if (phase === "more") {
         const all = content.collabGroups
-          .map((gr, i) => `${i + 1}. @${gr.host}  ·  ${gr.invites.map((h) => `@${h}`).join(" ")}`)
+          .map((gr, i) => `${i + 1}. @${escapeMd(gr.host)}  ·  ${gr.invites.map((h) => `@${escapeMd(h)}`).join(" ")}`)
           .join("\n");
         return {
           text: `📋 *New Ad Brief*\n\n${sum}\n\n🎭  *Groups defined:*\n${all}\n\n_Add another group or upload videos_`,
@@ -597,7 +611,7 @@ function renderContentStep(session) {
       return {
         text: `📋 *New Ad Brief*\n\n${sum}\n\n` +
               `📎  *Content for Group ${gIdx + 1}*  (${gIdx + 1} / ${content.collabGroups.length})\n` +
-              `Host: @${g.host}  ·  ${g.invites.map((h) => `@${h}`).join(" ")}\n` +
+              `Host: @${escapeMd(g.host)}  ·  ${g.invites.map((h) => `@${escapeMd(h)}`).join(" ")}\n` +
               `${n > 0 ? `✅  ${n} file(s) received` : "_Send video or images below ↓_\n💡  Tip: tap 📎 → *File* to keep full quality"}`,
         keyboard: n > 0
           ? Markup.inlineKeyboard([[b(isLast ? "✅  Done" : "➡️  Next group", "clb:nextVideo")]])
@@ -629,14 +643,14 @@ function renderMsg(session) {
     };
   }
   if (step === "bulkRefPrefix") {
-    const set = session._bulkName ? `Template: *${session._bulkName}*\n\n` : "";
+    const set = session._bulkName ? `Template: ${mdBold(session._bulkName)}\n\n` : "";
     return {
       text:     `${heading}\n\n${set}🏷️  *Campaign ref prefix?* _(optional)_\n_e.g. BET SLIP Day  →  Greg appends 1, 2, 3… each run_\n_Type below ↓ or skip_`,
       keyboard: buildKeyboard("bulkRefPrefix", session),
     };
   }
   if (step === "bulkStartNum") {
-    const prefix = session._bulkRefPrefix ? `*${session._bulkRefPrefix}*` : "this bulk";
+    const prefix = session._bulkRefPrefix ? mdBold(session._bulkRefPrefix) : "this bulk";
     const nextNum = (session._bulkStartNum || 0) + 1;
     return {
       text:     `${heading}\n\n🔢  *Where are we in ${prefix} right now?*\n_Pick the last completed # — next run will be *#${nextNum}*_`,
@@ -649,16 +663,16 @@ function renderMsg(session) {
       let refLine;
       if (isCampaignTemplate) {
         refLine = session._bulkRefPrefix
-          ? `Ref: ${session._bulkRefPrefix} 1, ${session._bulkRefPrefix} 2, … _(editable each run)_`
+          ? `Ref: ${escapeMd(session._bulkRefPrefix)} 1, ${escapeMd(session._bulkRefPrefix)} 2, … _(editable each run)_`
           : "No ref prefix — you'll set the ref each run";
       } else {
         const nextNum = (session._bulkStartNum || 0) + 1;
         refLine = session._bulkRefPrefix
-          ? `Ref: ${session._bulkRefPrefix} ${nextNum}, ${nextNum + 1}, …`
+          ? `Ref: ${escapeMd(session._bulkRefPrefix)} ${nextNum}, ${nextNum + 1}, …`
           : `Run counter starts at #${nextNum}`;
       }
       return {
-        text:     `${heading}\n\n*${session._bulkName || "Unnamed"}*\n${refLine}\n\n${renderSummary(answers)}`,
+        text:     `${heading}\n\n${mdBold(session._bulkName || "Unnamed")}\n${refLine}\n\n${renderSummary(answers)}`,
         keyboard: buildKeyboard("preview", session),
       };
     }
@@ -1726,9 +1740,22 @@ async function _doEdit(telegram, session) {
       session.chatId, session.wizardMsgId, undefined, text, opts
     );
   } catch (e) {
-    if (!e.message?.includes("not modified")) {
-      console.error("[wizard] edit error:", e.message);
+    if (e.message?.includes("not modified")) return;
+    if (/can't parse entities/i.test(e.message || "")) {
+      // Some user-typed value still broke the Markdown. Never leave the
+      // wizard frozen over formatting: resend the same screen unformatted.
+      console.error(`[wizard] edit error (retrying as plain text): ${e.message} (step=${session.step})`);
+      try {
+        await telegram.editMessageText(
+          session.chatId, session.wizardMsgId, undefined,
+          text.replace(/\\([_*`\[])/g, "$1"), { ...(keyboard || {}) },
+        );
+      } catch (e2) {
+        if (!e2.message?.includes("not modified")) console.error("[wizard] plain-text edit error:", e2.message);
+      }
+      return;
     }
+    console.error("[wizard] edit error:", e.message);
   }
 }
 
